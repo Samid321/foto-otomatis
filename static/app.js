@@ -39,9 +39,12 @@ function renderGallery() {
 }
 function capturePhoto() {
     if (!elements.video.videoWidth) return;
-    elements.canvas.width = elements.video.videoWidth; elements.canvas.height = elements.video.videoHeight;
+    const maxWidth = 640;
+    const scale = Math.min(1, maxWidth / elements.video.videoWidth);
+    elements.canvas.width = Math.round(elements.video.videoWidth * scale);
+    elements.canvas.height = Math.round(elements.video.videoHeight * scale);
     elements.canvas.getContext('2d').drawImage(elements.video, 0, 0);
-    state.photos.push({ filename: `gambar-${Date.now()}-${state.photos.length}.jpg`, kategori: state.selectedCategory, data: elements.canvas.toDataURL('image/jpeg', 0.82) });
+    state.photos.push({ filename: `gambar-${Date.now()}-${state.photos.length}.jpg`, kategori: state.selectedCategory, data: elements.canvas.toDataURL('image/jpeg', 0.72) });
     renderGallery();
 }
 function startCapture() {
@@ -50,7 +53,7 @@ function startCapture() {
     elements.countdownOverlay.classList.remove('hidden'); elements.countdownNumber.textContent = seconds;
     state.captureTimer = setInterval(() => {
         seconds -= 1; elements.countdownNumber.textContent = seconds;
-        if (seconds <= 0) { clearInterval(state.captureTimer); state.captureTimer = null; elements.countdownOverlay.classList.add('hidden'); capturePhoto(); state.captureLoop = setInterval(capturePhoto, 1000); setStatus('Mengambil gambar dari kamera browser...', 'text-emerald-400'); }
+        if (seconds <= 0) { clearInterval(state.captureTimer); state.captureTimer = null; elements.countdownOverlay.classList.add('hidden'); capturePhoto(); state.captureLoop = setInterval(capturePhoto, 300); setStatus('Mengambil gambar terus-menerus...', 'text-emerald-400'); }
     }, 1000);
 }
 function stopCapture() {
