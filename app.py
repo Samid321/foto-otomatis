@@ -1,32 +1,44 @@
-from flask import Flask, render_template, Response, jsonify, send_from_directory, request
-import cv2
-import os
-import json
 import base64
+from datetime import datetime, timezone
 import hashlib
-import urllib.request
-import urllib.parse
+import json
+import os
+import shutil
+import tarfile
+import uuid
 import urllib.error
+import urllib.parse
+import urllib.request
+
+import cv2
+from flask import Flask, Response, jsonify, render_template, request, send_from_directory
 
 app = Flask(__name__)
 
 camera = cv2.VideoCapture(0)
 tangkap = 0
 ambil_otomatis = False
+kategori_rekaman = None
 
-folder_foto = '/tmp/hasil_foto'
+folder_foto = os.environ.get('FOLDER_FOTO', '/tmp/hasil_foto')
+folder_dataset = {
+    'aman': os.path.join(folder_foto, 'aman'),
+    'tidak_aman': os.path.join(folder_foto, 'tidak_aman'),
+}
+batas_bytes = 500 * 1024 * 1024
+
 os.makedirs(folder_foto, exist_ok=True)
-
-# Batas /tmp Vercel gratis adalah 500 MB
-BATAS_BYTES = 500 * 1024 * 1024
+for folder in folder_dataset.values():
+    os.makedirs(folder, exist_ok=True)
 
 
 def hitung_ukuran():
-    total = 0
-    for f in os.listdir(folder_foto):
-        if f.endswith('.png'):
-            total += os.path.getsize(os.path.join(folder_foto, f))
-    return total
+    ukuran = 0
+    for root, _, files in os.walk(folder_foto):
+        for nama in files:
+            if nama.endswith('.png'):
+                ukuran += os.path.getsize(os.path.join(root, nama))
+    return ukuran
 
 
 ukuran_sekarang = hitung_ukuran()
@@ -42,10 +54,14 @@ def generate_frames():
         frame = cv2.flip(frame, 1)
 
         if ambil_otomatis:
-            if ukuran_sekarang >= BATAS_BYTES:
+            if ukuran_sekarang >= batas_bytes:
                 ambil_otomatis = False
             else:
-                nama_file = os.path.join(folder_foto, f'gambar{tangkap}.png')
+                folder_tujuan = folder_dataset[kategori_rekaman]
+                nama_file = os.path.join(folder_tujuan, f'gambar{tangkap}.png')
+                while os.path.exists(nama_file):
+                    tangkap += 1
+                    nama_file = os.path.join(folder_tujuan, f'gambar{tangkap}.png')
                 cv2.imwrite(nama_file, frame)
                 ukuran_sekarang += os.path.getsize(nama_file)
                 tangkap += 1
@@ -69,9 +85,18 @@ def video_feed():
 
 @app.route('/mulai', methods=['POST'])
 def mulai():
-    global ambil_otomatis
+    global ambil_otomatis, kategori_rekaman
+    data = request.get_json(silent=True) or {}
+    kategori = data.get('kategori')
+    if kategori not in folder_dataset:
+        return jsonify({
+            'status': 'error',
+            'message': 'Pilih kategori Aman atau Tidak aman sebelum merekam.'
+        }), 400
+
+    kategori_rekaman = kategori
     ambil_otomatis = True
-    return jsonify({'status': 'mulai'})
+    return jsonify({'status': 'mulai', 'kategori': kategori})
 
 
 @app.route('/berhenti', methods=['POST'])
@@ -83,26 +108,71 @@ def berhenti():
 
 @app.route('/hapus', methods=['POST'])
 def hapus():
-    global tangkap, ambil_otomatis, ukuran_sekarang
+    global tangkap, ambil_otomatis, ukuran_sekarang, kategori_rekaman
     ambil_otomatis = False
+    for nama_folder in folder_dataset.values():
+        shutil.rmtree(nama_folder, ignore_errors=True)
+        os.makedirs(nama_folder, exist_ok=True)
     for f in os.listdir(folder_foto):
-        if f.endswith('.png'):
-            os.remove(os.path.join(folder_foto, f))
+        path = os.path.join(folder_foto, f)
+        if os.path.isfile(path) and (f.endswith('.png') or f.endswith('.tar')):
+            os.remove(path)
     tangkap = 0
     ukuran_sekarang = 0
+    kategori_rekaman = None
     return jsonify({'status': 'terhapus'})
 
 
 @app.route('/daftar_foto')
 def daftar_foto():
-    files = [f for f in os.listdir(folder_foto) if f.endswith('.png')]
-    files.sort(key=lambda x: os.path.getmtime(os.path.join(folder_foto, x)), reverse=True)
+    files = []
+    for kategori, folder in [('belum_diberi_label', folder_foto), *folder_dataset.items()]:
+        if kategori == 'belum_diberi_label':
+            paths = [os.path.join(folder, f) for f in os.listdir(folder)
+                     if f.endswith('.png') and os.path.isfile(os.path.join(folder, f))]
+        else:
+            paths = [os.path.join(folder, f) for f in os.listdir(folder)
+                     if f.endswith('.png')]
+        for path in paths:
+            files.append({
+                'filename': os.path.basename(path),
+                'kategori': kategori,
+                'url_kategori': '' if kategori == 'belum_diberi_label' else kategori,
+                'modified': os.path.getmtime(path),
+            })
+    files.sort(key=lambda item: item['modified'], reverse=True)
     return jsonify({
         'foto': files,
         'total_bytes': ukuran_sekarang,
-        'batas_bytes': BATAS_BYTES,
-        'penuh': ukuran_sekarang >= BATAS_BYTES
+        'batas_bytes': batas_bytes,
+        'penuh': ukuran_sekarang >= batas_bytes,
+        'jumlah_aman': sum(item['kategori'] == 'aman' for item in files),
+        'jumlah_tidak_aman': sum(item['kategori'] == 'tidak_aman' for item in files),
+        'jumlah_belum_diberi_label': sum(item['kategori'] == 'belum_diberi_label' for item in files),
     })
+
+
+@app.route('/label_foto', methods=['POST'])
+def label_foto():
+    data = request.get_json(silent=True) or {}
+    nama = os.path.basename(data.get('filename', ''))
+    kategori = data.get('kategori')
+    if kategori not in folder_dataset:
+        return jsonify({'status': 'error', 'message': 'Kategori harus aman atau tidak_aman.'}), 400
+
+    sumber = os.path.join(folder_foto, nama)
+    if not os.path.isfile(sumber):
+        for folder in folder_dataset.values():
+            kandidat = os.path.join(folder, nama)
+            if os.path.isfile(kandidat):
+                sumber = kandidat
+                break
+    if not os.path.isfile(sumber):
+        return jsonify({'status': 'error', 'message': 'Foto tidak ditemukan.'}), 404
+
+    tujuan = os.path.join(folder_dataset[kategori], nama)
+    os.replace(sumber, tujuan)
+    return jsonify({'status': 'ok', 'filename': nama, 'kategori': kategori})
 
 
 def load_env():
@@ -124,20 +194,54 @@ def buka_url(req):
     try:
         return urllib.request.urlopen(req, timeout=20)
     except urllib.error.URLError:
-        # Coba langsung tanpa proxy environment jika koneksi ditolak
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         return opener.open(req, timeout=20)
 
 
 def b2_request(url, data=None, headers=None):
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method='POST' if data is not None else 'GET')
+    method = 'POST' if data is not None else 'GET'
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     with buka_url(req) as resp:
         return json.loads(resp.read().decode('utf-8'))
+
+
+def b2_upload_bytes(auth, nama, isi_file, content_type):
+    upload_info = b2_request(
+        f"{auth['api_url']}/b2api/v2/b2_get_upload_url",
+        data=json.dumps({'bucketId': auth['bucket_id']}).encode('utf-8'),
+        headers={'Authorization': auth['auth_token'], 'Content-Type': 'application/json'}
+    )
+    sha1 = hashlib.sha1(isi_file).hexdigest()
+    req = urllib.request.Request(
+        upload_info['uploadUrl'],
+        data=isi_file,
+        method='POST',
+        headers={
+            'Authorization': upload_info['authorizationToken'],
+            'X-Bz-File-Name': urllib.parse.quote(nama),
+            'Content-Type': content_type,
+            'X-Bz-Content-Sha1': sha1
+        }
+    )
+    with buka_url(req) as response:
+        if response.status != 200:
+            raise ValueError(f'Upload gagal untuk {nama}')
 
 
 b2_cache = {}
 
 
+def upload_to_b2(path, nama, content_type):
+    with open(path, 'rb') as file:
+        isi_file = file.read()
+
+    try:
+        b2_upload_bytes(get_b2_auth(), nama, isi_file, content_type)
+    except urllib.error.HTTPError as error:
+        if error.code != 401:
+            raise
+        b2_cache.clear()
+        b2_upload_bytes(get_b2_auth(), nama, isi_file, content_type)
 def get_b2_auth():
     if 'auth' in b2_cache:
         return b2_cache['auth']
@@ -175,62 +279,72 @@ def b2_upload_one():
     data = request.get_json(silent=True) or {}
     nama = os.path.basename(data.get('filename', ''))
     path = os.path.join(folder_foto, nama)
-    if not nama or not os.path.exists(path):
+    if not nama or not os.path.isfile(path):
         return jsonify({'status': 'error', 'message': 'File tidak ditemukan.'}), 404
 
-    tahap = 'b2_authorize_account'
     try:
-        auth = get_b2_auth()
-        tahap = 'b2_get_upload_url'
-        try:
-            upload_info = b2_request(
-                f"{auth['api_url']}/b2api/v2/b2_get_upload_url",
-                data=json.dumps({'bucketId': auth['bucket_id']}).encode('utf-8'),
-                headers={'Authorization': auth['auth_token'], 'Content-Type': 'application/json'}
-            )
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                b2_cache.clear()
-                auth = get_b2_auth()
-                upload_info = b2_request(
-                    f"{auth['api_url']}/b2api/v2/b2_get_upload_url",
-                    data=json.dumps({'bucketId': auth['bucket_id']}).encode('utf-8'),
-                    headers={'Authorization': auth['auth_token'], 'Content-Type': 'application/json'}
-                )
-            else:
-                raise
-
-        tahap = 'b2_upload_file'
-        with open(path, 'rb') as fp:
-            isi_file = fp.read()
-
-        sha1 = hashlib.sha1(isi_file).hexdigest()
-        req = urllib.request.Request(
-            upload_info['uploadUrl'],
-            data=isi_file,
-            method='POST',
-            headers={
-                'Authorization': upload_info['authorizationToken'],
-                'X-Bz-File-Name': urllib.parse.quote(nama),
-                'Content-Type': 'image/png',
-                'X-Bz-Content-Sha1': sha1
-            }
-        )
-        with buka_url(req) as resp:
-            if resp.status == 200:
-                return jsonify({'status': 'ok', 'filename': nama})
-
-        return jsonify({'status': 'error', 'message': f'Upload gagal untuk {nama}'}), 500
+        upload_to_b2(path, nama, 'image/png')
+        return jsonify({'status': 'ok', 'filename': nama})
     except urllib.error.HTTPError as e:
         detail = e.read().decode('utf-8', errors='ignore')
-        return jsonify({'status': 'error', 'message': f'Gagal di {tahap}: HTTP {e.code} {detail}'}), e.code
+        return jsonify({'status': 'error', 'message': f'Upload gagal: HTTP {e.code} {detail}'}), e.code
     except Exception as e:
-        return jsonify({'status': 'error', 'message': f'Gagal di {tahap}: {e}'}), 500
+        return jsonify({'status': 'error', 'message': f'Upload gagal: {e}'}), 500
 
 
-@app.route('/hasil_foto/<filename>')
-def tampil_foto(filename):
-    return send_from_directory(folder_foto, filename)
+@app.route('/b2_upload_dataset', methods=['POST'])
+def b2_upload_dataset():
+    data = request.get_json(silent=True) or {}
+    kategori = data.get('kategori')
+    if kategori not in folder_dataset:
+        return jsonify({
+            'status': 'error',
+            'message': 'Pilih kategori Aman atau Tidak aman sebelum upload.'
+        }), 400
+
+    folder = folder_dataset[kategori]
+    foto = [
+        nama for nama in os.listdir(folder)
+        if nama.endswith('.png') and os.path.isfile(os.path.join(folder, nama))
+    ]
+    if not foto:
+        return jsonify({
+            'status': 'error',
+            'message': f'Belum ada foto di folder {kategori}.'
+        }), 400
+
+    nomor_upload = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+    nomor_upload += f'_{uuid.uuid4().hex[:8]}'
+    nama_arsip = f'{kategori}_{nomor_upload}.tar'
+    path_arsip = os.path.join(folder_foto, nama_arsip)
+    nama_b2 = f'dataset/{kategori}/{nama_arsip}'
+
+    try:
+        with tarfile.open(path_arsip, 'w') as tar:
+            tar.add(folder, arcname=kategori)
+        upload_to_b2(path_arsip, nama_b2, 'application/x-tar')
+        return jsonify({
+            'status': 'ok',
+            'kategori': kategori,
+            'filename': nama_arsip,
+            'file': nama_b2,
+        })
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode('utf-8', errors='ignore')
+        return jsonify({'status': 'error', 'message': f'Upload gagal: HTTP {e.code} {detail}'}), e.code
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': f'Upload gagal: {e}'}), 500
+    finally:
+        if os.path.isfile(path_arsip):
+            os.remove(path_arsip)
+
+
+@app.route('/hasil_foto/<path:lokasi>')
+def tampil_foto(lokasi):
+    bagian = lokasi.split('/', 1)
+    if len(bagian) == 2 and bagian[0] in folder_dataset:
+        return send_from_directory(folder_dataset[bagian[0]], bagian[1])
+    return send_from_directory(folder_foto, os.path.basename(lokasi))
 
 
 if __name__ == '__main__':

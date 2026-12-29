@@ -25,23 +25,42 @@
         </div>
 
         <div class="mt-5 flex flex-col items-center gap-3">
+            <div class="w-full max-w-md">
+                <p class="text-sm font-medium text-slate-200 mb-2">Kategori rekaman</p>
+                <div class="grid grid-cols-2 gap-2">
+                    <button type="button" data-recording-category="aman"
+                        class="category-button rounded-xl border border-slate-600 bg-slate-900 px-4 py-3 text-sm hover:border-emerald-400">
+                        <span class="block text-emerald-400 font-semibold">Aman</span>
+                        <span class="text-xs text-slate-400">Masuk folder aman</span>
+                    </button>
+                    <button type="button" data-recording-category="tidak_aman"
+                        class="category-button rounded-xl border border-slate-600 bg-slate-900 px-4 py-3 text-sm hover:border-red-400">
+                        <span class="block text-red-400 font-semibold">Tidak aman</span>
+                        <span class="text-xs text-slate-400">Masuk folder tidak aman</span>
+                    </button>
+                </div>
+                <p id="kategori-terpilih" class="text-xs text-slate-400 mt-2 text-center">
+                    Pilih kategori sebelum menekan Ambil Gambar.
+                </p>
+            </div>
+
             <div class="flex gap-3">
-                <button id="btn-ambil" onclick="mulaiHitung()"
+                <button id="btn-ambil"
                     class="bg-blue-600 hover:bg-blue-500 disabled:bg-slate-600 px-6 py-2.5 rounded-xl font-medium">
                     Ambil Gambar
                 </button>
-                <button id="btn-stop" onclick="stopAmbil()"
+                <button id="btn-stop"
                     class="hidden bg-red-600 hover:bg-red-500 px-6 py-2.5 rounded-xl font-medium">
                     Stop
                 </button>
             </div>
             <p id="status" class="text-sm text-slate-400 text-center">
-                Tekan tombol di atas untuk hitung mundur 5 detik, lalu gambar otomatis diambil terus-menerus.
+                Pilih kategori rekaman, lalu tekan Ambil Gambar untuk memulai.
             </p>
 
             <div id="b2-progress-wrap" class="hidden w-full max-w-md mt-1">
                 <div class="flex justify-between text-xs font-semibold mb-1">
-                    <span class="text-emerald-400 tracking-wide">UPLOADING...</span>
+                    <span class="text-emerald-400 tracking-wide">PROSES UPLOAD</span>
                     <span id="b2-progress-text" class="text-slate-200">0% (0/0)</span>
                 </div>
                 <div class="w-full h-5 bg-slate-900 rounded-full border-2 border-slate-600 p-0.5 overflow-hidden shadow-inner">
@@ -59,15 +78,17 @@
             <div>
                 <h3 class="text-lg font-semibold">Hasil Gambar (<span id="jumlah-foto">0</span>)</h3>
                 <p class="text-xs text-slate-400">
-                    Lokasi: /tmp/hasil_foto &bull; Terpakai: <span id="ukuran-foto" class="text-slate-200 font-medium">0 KB</span> / 500 MB (Limit Vercel)
+                    Aman: <span id="jumlah-aman" class="text-emerald-400">0</span> &bull;
+                    Tidak aman: <span id="jumlah-tidak-aman" class="text-red-400">0</span><br>
+                    Terpakai: <span id="ukuran-foto" class="text-slate-200 font-medium">0 KB</span> / 500 MB (Limit Vercel)
                 </p>
             </div>
             <div class="flex gap-2">
-                <button onclick="simpanB2()"
+                <button id="btn-simpan"
                     class="bg-emerald-600 hover:bg-emerald-500 text-xs px-3.5 py-2 rounded-lg font-medium">
-                    Simpan ke Backblaze
+                    Arsipkan & Simpan ke Backblaze
                 </button>
-                <button onclick="hapusFoto()"
+                <button id="btn-hapus"
                     class="bg-red-600 hover:bg-red-500 text-xs px-3.5 py-2 rounded-lg font-medium">
                     Hapus Semua
                 </button>
@@ -81,182 +102,7 @@
         <div id="galeri" class="hidden grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4"></div>
     </div>
 
-    <script>
-        let timerHitung = null;
-        let timerGaleri = null;
-        let sudahAda = new Set();
-
-        const btnAmbil = document.getElementById('btn-ambil');
-        const btnStop = document.getElementById('btn-stop');
-        const overlayHitung = document.getElementById('overlay-hitung');
-        const angkaHitung = document.getElementById('angka-hitung');
-        const statusTeks = document.getElementById('status');
-        const galeri = document.getElementById('galeri');
-        const kosong = document.getElementById('kosong');
-        const jumlahFoto = document.getElementById('jumlah-foto');
-        const ukuranFoto = document.getElementById('ukuran-foto');
-        const progressWrap = document.getElementById('b2-progress-wrap');
-        const progressBar = document.getElementById('b2-progress-bar');
-        const progressText = document.getElementById('b2-progress-text');
-
-        function formatUkuran(bytes) {
-            if (bytes < 1024 * 1024) {
-                return (bytes / 1024).toFixed(1) + ' KB';
-            }
-            return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
-        }
-
-        async function muatGaleri() {
-            const res = await fetch('/daftar_foto');
-            const data = await res.json();
-
-            jumlahFoto.textContent = data.foto.length;
-            ukuranFoto.textContent = formatUkuran(data.total_bytes || 0);
-
-            if (data.penuh && timerGaleri) {
-                await stopAmbil();
-                statusTeks.textContent = 'Batas penyimpanan Vercel (500 MB) tercapai.';
-                statusTeks.className = 'text-sm text-amber-400 text-center';
-            }
-
-            if (data.foto.length > 0) {
-                kosong.classList.add('hidden');
-                galeri.classList.remove('hidden');
-            }
-
-            const baru = data.foto.filter(nama => !sudahAda.has(nama));
-            for (let i = baru.length - 1; i >= 0; i--) {
-                const nama = baru[i];
-                sudahAda.add(nama);
-
-                const item = document.createElement('div');
-                item.className = 'bg-slate-900 rounded-xl overflow-hidden border border-slate-700';
-                item.innerHTML = `
-                    <img src="/hasil_foto/${nama}" alt="${nama}" class="w-full aspect-video object-cover">
-                    <div class="p-2 text-xs text-slate-300 truncate">${nama}</div>
-                `;
-                galeri.prepend(item);
-            }
-        }
-
-        function mulaiHitung() {
-            let detik = 5;
-            btnAmbil.disabled = true;
-            btnStop.classList.remove('hidden');
-            overlayHitung.classList.remove('hidden');
-            angkaHitung.textContent = detik;
-            statusTeks.textContent = 'Bersiap... ' + detik;
-
-            timerHitung = setInterval(async () => {
-                detik--;
-                angkaHitung.textContent = detik;
-                statusTeks.textContent = 'Bersiap... ' + detik;
-
-                if (detik <= 0) {
-                    clearInterval(timerHitung);
-                    timerHitung = null;
-                    overlayHitung.classList.add('hidden');
-
-                    await fetch('/mulai', { method: 'POST' });
-                    statusTeks.textContent = 'Mengambil gambar terus-menerus...';
-                    statusTeks.className = 'text-sm text-emerald-400 text-center';
-
-                    muatGaleri();
-                    timerGaleri = setInterval(muatGaleri, 500);
-                }
-            }, 1000);
-        }
-
-        async function stopAmbil() {
-            if (timerHitung) {
-                clearInterval(timerHitung);
-                timerHitung = null;
-            }
-            if (timerGaleri) {
-                clearInterval(timerGaleri);
-                timerGaleri = null;
-            }
-
-            await fetch('/berhenti', { method: 'POST' });
-            overlayHitung.classList.add('hidden');
-            btnAmbil.disabled = false;
-            btnStop.classList.add('hidden');
-            statusTeks.textContent = 'Pengambilan gambar dihentikan.';
-            statusTeks.className = 'text-sm text-slate-400 text-center';
-            muatGaleri();
-        }
-
-        async function hapusFoto() {
-            await stopAmbil();
-            await fetch('/hapus', { method: 'POST' });
-            sudahAda.clear();
-            galeri.innerHTML = '';
-            jumlahFoto.textContent = '0';
-            ukuranFoto.textContent = '0.0 KB';
-            galeri.classList.add('hidden');
-            kosong.classList.remove('hidden');
-            statusTeks.textContent = 'Semua foto berhasil dihapus.';
-        }
-
-        async function simpanB2() {
-            try {
-                const listRes = await fetch('/daftar_foto');
-                const listData = await listRes.json();
-                const daftar = listData.foto || [];
-
-                if (daftar.length === 0) {
-                    statusTeks.textContent = 'Belum ada foto untuk diunggah.';
-                    statusTeks.className = 'text-sm text-red-400 text-center';
-                    return;
-                }
-
-                let selesai = 0;
-                let idx = 0;
-                let errorMsg = null;
-
-                progressWrap.classList.remove('hidden');
-                progressBar.style.width = '0%';
-                progressText.textContent = `0% (0/${daftar.length})`;
-                statusTeks.textContent = 'Mengunggah foto ke Backblaze B2...';
-                statusTeks.className = 'text-sm text-amber-400 text-center';
-
-                async function worker() {
-                    while (idx < daftar.length && !errorMsg) {
-                        const nama = daftar[idx++];
-                        const res = await fetch('/b2_upload_one', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ filename: nama })
-                        });
-                        const data = await res.json();
-                        if (!res.ok) {
-                            errorMsg = data.message || 'Gagal upload ke Backblaze B2.';
-                            return;
-                        }
-                        selesai++;
-                        const persen = Math.round((selesai / daftar.length) * 100);
-                        progressBar.style.width = persen + '%';
-                        progressText.textContent = `${persen}% (${selesai}/${daftar.length})`;
-                    }
-                }
-
-                await Promise.all([worker(), worker(), worker()]);
-
-                if (errorMsg) {
-                    statusTeks.textContent = errorMsg;
-                    statusTeks.className = 'text-sm text-red-400 text-center';
-                } else {
-                    statusTeks.textContent = `${selesai} foto berhasil disimpan ke Backblaze B2.`;
-                    statusTeks.className = 'text-sm text-emerald-400 text-center';
-                }
-            } catch (err) {
-                statusTeks.textContent = 'Koneksi gagal saat upload ke Backblaze B2.';
-                statusTeks.className = 'text-sm text-red-400 text-center';
-            }
-        }
-
-        muatGaleri();
-    </script>
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 
 </body>
 </html>
