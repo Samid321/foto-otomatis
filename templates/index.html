@@ -3,21 +3,22 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Kamera OpenCV + Flask</title>
+    <title>Foto Otomatis</title>
     <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-slate-900 text-white min-h-screen flex flex-col items-center py-8 px-4">
 
     <div class="w-full max-w-2xl bg-slate-800 rounded-2xl shadow-xl p-6 border border-slate-700">
         <div class="flex items-center justify-between mb-4">
-            <h2 class="text-xl font-semibold">Preview Kamera (OpenCV)</h2>
+            <h2 class="text-xl font-semibold">Preview Kamera</h2>
             <span class="text-xs text-emerald-400 bg-emerald-400/10 px-3 py-1 rounded-full border border-emerald-400/20">
-                Live CV2
+                Browser Camera
             </span>
         </div>
 
         <div class="relative overflow-hidden rounded-xl bg-black aspect-video border border-slate-700">
-            <img src="{{ url_for('video_feed') }}" alt="Live Camera" class="w-full h-full object-cover">
+            <video id="preview-kamera" autoplay muted playsinline class="w-full h-full object-cover"></video>
+            <canvas id="kanvas-foto" class="hidden"></canvas>
 
             <div id="overlay-hitung" class="hidden absolute inset-0 bg-black/50 flex items-center justify-center">
                 <span id="angka-hitung" class="text-7xl font-bold text-white">5</span>
@@ -80,7 +81,7 @@
                 <p class="text-xs text-slate-400">
                     Aman: <span id="jumlah-aman" class="text-emerald-400">0</span> &bull;
                     Tidak aman: <span id="jumlah-tidak-aman" class="text-red-400">0</span><br>
-                    Terpakai: <span id="ukuran-foto" class="text-slate-200 font-medium">0 KB</span> / 500 MB (Limit Vercel)
+                    Tersimpan sementara di browser: <span id="ukuran-foto" class="text-slate-200 font-medium">0 KB</span>
                 </p>
             </div>
             <div class="flex gap-2">

@@ -10,12 +10,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-import cv2
-from flask import Flask, Response, jsonify, render_template, request, send_from_directory
+from flask import Flask, jsonify, render_template, request, send_from_directory
 
 app = Flask(__name__)
 
-camera = cv2.VideoCapture(0)
 tangkap = 0
 ambil_otomatis = False
 kategori_rekaman = None
@@ -44,43 +42,9 @@ def hitung_ukuran():
 ukuran_sekarang = hitung_ukuran()
 
 
-def generate_frames():
-    global tangkap, ambil_otomatis, ukuran_sekarang
-    while True:
-        has_frame, frame = camera.read()
-        if not has_frame:
-            break
-
-        frame = cv2.flip(frame, 1)
-
-        if ambil_otomatis:
-            if ukuran_sekarang >= batas_bytes:
-                ambil_otomatis = False
-            else:
-                folder_tujuan = folder_dataset[kategori_rekaman]
-                nama_file = os.path.join(folder_tujuan, f'gambar{tangkap}.png')
-                while os.path.exists(nama_file):
-                    tangkap += 1
-                    nama_file = os.path.join(folder_tujuan, f'gambar{tangkap}.png')
-                cv2.imwrite(nama_file, frame)
-                ukuran_sekarang += os.path.getsize(nama_file)
-                tangkap += 1
-
-        ret, buffer = cv2.imencode('.jpg', frame)
-        frame_bytes = buffer.tobytes()
-
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-
-
 @app.route('/')
 def index():
     return render_template('index.html')
-
-
-@app.route('/video_feed')
-def video_feed():
-    return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
 
 
 @app.route('/mulai', methods=['POST'])
@@ -285,6 +249,30 @@ def b2_upload_one():
     try:
         upload_to_b2(path, nama, 'image/png')
         return jsonify({'status': 'ok', 'filename': nama})
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode('utf-8', errors='ignore')
+        return jsonify({'status': 'error', 'message': f'Upload gagal: HTTP {e.code} {detail}'}), e.code
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': f'Upload gagal: {e}'}), 500
+
+
+@app.route('/b2_upload_image', methods=['POST'])
+def b2_upload_image():
+    """Upload a browser-captured image without relying on Vercel's filesystem."""
+    data = request.get_json(silent=True) or {}
+    nama = os.path.basename(data.get('filename', ''))
+    isi_data = data.get('data', '')
+    kategori = data.get('kategori')
+    if kategori not in folder_dataset or not nama or not isinstance(isi_data, str):
+        return jsonify({'status': 'error', 'message': 'Data foto tidak valid.'}), 400
+    if not isi_data.startswith('data:image/') or ',' not in isi_data:
+        return jsonify({'status': 'error', 'message': 'Format foto harus berupa data URL gambar.'}), 400
+
+    try:
+        isi_file = base64.b64decode(isi_data.split(',', 1)[1], validate=True)
+        nama_b2 = f'dataset/{kategori}/{nama}'
+        b2_upload_bytes(get_b2_auth(), nama_b2, isi_file, 'image/jpeg')
+        return jsonify({'status': 'ok', 'filename': nama, 'file': nama_b2})
     except urllib.error.HTTPError as e:
         detail = e.read().decode('utf-8', errors='ignore')
         return jsonify({'status': 'error', 'message': f'Upload gagal: HTTP {e.code} {detail}'}), e.code
