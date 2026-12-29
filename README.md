@@ -94,8 +94,4 @@ foto-otomatis/
 
 ---
 
-## Deployment di Vercel
 
-Jika dideploy ke Vercel (paket gratis / Hobby):
-- Tambahkan `B2_KEY_ID` dan `B2_APP_KEY` pada menu **Project Settings → Environment Variables** di dashboard Vercel.
-- Batas penyimpanan sementara `/tmp` di Vercel adalah `500 MB`, yang sudah dibatasi otomatis oleh aplikasi ini.
