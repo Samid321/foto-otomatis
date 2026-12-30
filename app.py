@@ -235,6 +235,7 @@ def get_b2_auth():
         bucket_id = buckets[0]['bucketId']
 
     b2_cache['auth'] = {
+        'account_id': auth_data['accountId'],
         'api_url': api_url,
         'auth_token': auth_token,
         'bucket_id': bucket_id
@@ -253,6 +254,80 @@ def b2_upload_one():
     try:
         upload_to_b2(path, nama, 'image/png')
         return jsonify({'status': 'ok', 'filename': nama})
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode('utf-8', errors='ignore')
+        return jsonify({'status': 'error', 'message': f'Upload gagal: HTTP {e.code} {detail}'}), e.code
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': f'Upload gagal: {e}'}), 500
+
+
+@app.route('/b2_get_upload', methods=['POST'])
+def b2_get_upload():
+    data = request.get_json(silent=True) or {}
+    nama = os.path.basename(data.get('filename', '') or '')
+    if not nama:
+        nomor = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+        nama = f'dataset_{nomor}_{uuid.uuid4().hex[:6]}.tar'
+
+    try:
+        auth = get_b2_auth()
+        if not b2_cache.get('cors_checked'):
+            try:
+                b2_request(
+                    f"{auth['api_url']}/b2api/v2/b2_update_bucket",
+                    data=json.dumps({
+                        'accountId': auth['account_id'],
+                        'bucketId': auth['bucket_id'],
+                        'corsRules': [{
+                            'corsRuleName': 'allowBrowserUpload',
+                            'allowedOrigins': ['*'],
+                            'allowedOperations': ['b2_upload_file'],
+                            'allowedHeaders': ['authorization', 'content-type', 'x-bz-file-name', 'x-bz-content-sha1'],
+                            'maxAgeSeconds': 3600,
+                        }],
+                    }).encode('utf-8'),
+                    headers={'Authorization': auth['auth_token'], 'Content-Type': 'application/json'}
+                )
+            except Exception:
+                pass
+            b2_cache['cors_checked'] = True
+
+        upload_info = b2_request(
+            f"{auth['api_url']}/b2api/v2/b2_get_upload_url",
+            data=json.dumps({'bucketId': auth['bucket_id']}).encode('utf-8'),
+            headers={'Authorization': auth['auth_token'], 'Content-Type': 'application/json'}
+        )
+        return jsonify({
+            'uploadUrl': upload_info['uploadUrl'],
+            'authorizationToken': upload_info['authorizationToken'],
+            'fileName': f'dataset/{nama}',
+        })
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode('utf-8', errors='ignore')
+        return jsonify({'status': 'error', 'message': f'Gagal menyiapkan upload: HTTP {e.code} {detail}'}), e.code
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': f'Gagal menyiapkan upload: {e}'}), 500
+
+
+@app.route('/b2_upload_tar', methods=['POST'])
+def b2_upload_tar():
+    tar_file = request.files.get('file')
+    if not tar_file:
+        return jsonify({'status': 'error', 'message': 'File .tar tidak ditemukan.'}), 400
+
+    nama = os.path.basename(tar_file.filename or 'dataset.tar')
+    isi_tar = tar_file.read()
+    nama_b2 = f'dataset/{nama}'
+
+    try:
+        try:
+            b2_upload_bytes(get_b2_auth(), nama_b2, isi_tar, 'application/x-tar')
+        except urllib.error.HTTPError as error:
+            if error.code != 401:
+                raise
+            b2_cache.clear()
+            b2_upload_bytes(get_b2_auth(), nama_b2, isi_tar, 'application/x-tar')
+        return jsonify({'status': 'ok', 'filename': nama, 'file': nama_b2})
     except urllib.error.HTTPError as e:
         detail = e.read().decode('utf-8', errors='ignore')
         return jsonify({'status': 'error', 'message': f'Upload gagal: HTTP {e.code} {detail}'}), e.code

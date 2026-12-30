@@ -69,7 +69,7 @@ function updateCounts() {
 }
 
 const MAX_GALLERY_ITEMS = 60;
-const MAX_BATCH_BYTES = 2 * 1024 * 1024; // 2 MB agar aman di bawah limit 4.5 MB Vercel
+const MAX_VERCEL_BYTES = 3.5 * 1024 * 1024; // Batas aman upload via serverless Vercel (4.5 MB)
 
 function createPhotoCard(photo) {
     const card = document.createElement('div');
@@ -162,25 +162,98 @@ function stopCapture() {
     setStatus('Pengambilan gambar dihentikan.');
 }
 
-function createBatches(photos) {
-    const batches = [];
-    let current = [];
-    let currentBytes = 0;
+function base64KeBytes(dataUrl) {
+    const base64 = dataUrl.split(',', 1)[1];
+    const biner = atob(base64);
+    const bytes = new Uint8Array(biner.length);
+    for (let i = 0; i < biner.length; i++) {
+        bytes[i] = biner.charCodeAt(i);
+    }
+    return bytes;
+}
+
+function tulisString(buf, offset, str) {
+    for (let i = 0; i < str.length; i++) {
+        buf[offset + i] = str.charCodeAt(i) & 0xff;
+    }
+}
+
+function buatTar(photos) {
+    const encoder = new TextEncoder();
+    const parts = [];
 
     for (const photo of photos) {
-        const size = photo.data.length + photo.filename.length + 64;
-        if (current.length > 0 && currentBytes + size > MAX_BATCH_BYTES) {
-            batches.push(current);
-            current = [];
-            currentBytes = 0;
+        const isi = base64KeBytes(photo.data);
+        const namaPath = `${photo.kategori}/${photo.filename}`.slice(0, 99);
+        const header = new Uint8Array(512);
+
+        tulisString(header, 0, namaPath);
+        tulisString(header, 100, '0000644\0');
+        tulisString(header, 108, '0000000\0');
+        tulisString(header, 116, '0000000\0');
+        tulisString(header, 124, isi.length.toString(8).padStart(11, '0') + '\0');
+        tulisString(header, 136, Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + '\0');
+        tulisString(header, 148, '        ');
+        tulisString(header, 156, '0');
+        tulisString(header, 257, 'ustar\0');
+        tulisString(header, 263, '00');
+
+        // Gunakan encoder agar aman jika ada karakter non-ASCII
+        const namaBytes = encoder.encode(namaPath);
+        header.set(namaBytes.slice(0, 99), 0);
+
+        let checksum = 0;
+        for (let i = 0; i < 512; i++) checksum += header[i];
+        tulisString(header, 148, checksum.toString(8).padStart(6, '0') + '\0 ');
+
+        parts.push(header, isi);
+        const sisa = isi.length % 512;
+        if (sisa !== 0) {
+            parts.push(new Uint8Array(512 - sisa));
         }
-        current.push(photo);
-        currentBytes += size;
     }
-    if (current.length > 0) {
-        batches.push(current);
-    }
-    return batches;
+
+    parts.push(new Uint8Array(1024));
+    return new Blob(parts, { type: 'application/x-tar' });
+}
+
+async function hitungSha1(buffer) {
+    const hashBuffer = await crypto.subtle.digest('SHA-1', buffer);
+    return Array.from(new Uint8Array(hashBuffer))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+}
+
+function kirimDenganProgress(url, body, headers = {}) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url, true);
+        Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable) {
+                const percent = Math.min(99, Math.round((e.loaded / e.total) * 100));
+                elements.progressBar.style.width = `${percent}%`;
+                elements.progressText.textContent = `${percent}% (${formatSize(e.loaded)} / ${formatSize(e.total)})`;
+            }
+        };
+
+        xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                resolve(xhr.responseText);
+            } else {
+                let msg = `Upload gagal (HTTP ${xhr.status})`;
+                try {
+                    const err = JSON.parse(xhr.responseText);
+                    if (err.message) msg = err.message;
+                } catch {}
+                reject(new Error(msg));
+            }
+        };
+
+        xhr.onerror = () => reject(new Error('Koneksi terputus atau diblokir CORS bucket Backblaze B2.'));
+        xhr.send(body);
+    });
 }
 
 async function saveDataset() {
@@ -189,51 +262,50 @@ async function saveDataset() {
         return;
     }
 
-    const batches = createBatches(state.photos);
-    let uploadedPhotos = 0;
-    let totalArchives = 0;
+    const sekarang = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
+    const namaArsip = `dataset_${sekarang}.tar`;
+    const tarBlob = buatTar(state.photos);
 
     elements.saveButton.disabled = true;
     elements.progress.classList.remove('hidden');
     elements.progressBar.style.width = '0%';
-    elements.progressText.textContent = `0% (0/${state.photos.length})`;
-    setStatus(`Mengarsipkan & mengunggah dalam ${batches.length} paket...`, 'text-amber-400');
+    elements.progressText.textContent = `0% (0 KB / ${formatSize(tarBlob.size)})`;
+    setStatus(`Mengarsipkan ${state.photos.length} foto menjadi 1 file ${namaArsip}...`, 'text-amber-400');
 
     try {
-        for (const batch of batches) {
-            const response = await fetch('/b2_upload_image', {
+        if (tarBlob.size <= MAX_VERCEL_BYTES) {
+            const form = new FormData();
+            form.append('file', tarBlob, namaArsip);
+            await kirimDenganProgress('/b2_upload_tar', form);
+        } else {
+            const prepRes = await fetch('/b2_get_upload', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ photos: batch }),
+                body: JSON.stringify({ filename: namaArsip }),
             });
-
-            if (!response.ok) {
-                const rawText = await response.text();
-                let msg = `Upload gagal (HTTP ${response.status})`;
-                try {
-                    const errJson = JSON.parse(rawText);
-                    if (errJson.message) msg = errJson.message;
-                } catch {
-                    if (rawText) msg = `${msg}: ${rawText.slice(0, 120)}`;
-                }
-                setStatus(msg, 'text-red-400');
-                return;
+            const prepData = await prepRes.json();
+            if (!prepRes.ok) {
+                throw new Error(prepData.message || 'Gagal menyiapkan upload ke Backblaze B2.');
             }
 
-            const result = await response.json();
-            totalArchives += (result.results || []).length;
-            uploadedPhotos += batch.length;
-            const percent = Math.round((uploadedPhotos / state.photos.length) * 100);
-            elements.progressBar.style.width = `${percent}%`;
-            elements.progressText.textContent = `${percent}% (${uploadedPhotos}/${state.photos.length})`;
+            const buffer = await tarBlob.arrayBuffer();
+            const sha1 = await hitungSha1(buffer);
+            await kirimDenganProgress(prepData.uploadUrl, buffer, {
+                'Authorization': prepData.authorizationToken,
+                'X-Bz-File-Name': encodeURIComponent(prepData.fileName),
+                'Content-Type': 'application/x-tar',
+                'X-Bz-Content-Sha1': sha1,
+            });
         }
 
+        elements.progressBar.style.width = '100%';
+        elements.progressText.textContent = `100% (${formatSize(tarBlob.size)})`;
         setStatus(
-            `Semua ${uploadedPhotos} foto berhasil diarsipkan dan disimpan ke Backblaze B2 (${totalArchives} arsip .tar).`,
+            `Berhasil! ${state.photos.length} foto tersimpan dalam 1 file ${namaArsip} di Backblaze B2.`,
             'text-emerald-400'
         );
     } catch (error) {
-        setStatus(`Koneksi gagal saat upload: ${error.message}`, 'text-red-400');
+        setStatus(error.message, 'text-red-400');
     } finally {
         elements.saveButton.disabled = false;
     }
