@@ -183,11 +183,13 @@ function buatTar(photos) {
     const parts = [];
 
     for (const photo of photos) {
+        if (!photo.data || !photo.data.includes(',')) continue;
         const isi = base64KeBytes(photo.data);
         const namaPath = `${photo.kategori}/${photo.filename}`.slice(0, 99);
         const header = new Uint8Array(512);
 
-        tulisString(header, 0, namaPath);
+        const namaBytes = encoder.encode(namaPath);
+        header.set(namaBytes.slice(0, 99), 0);
         tulisString(header, 100, '0000644\0');
         tulisString(header, 108, '0000000\0');
         tulisString(header, 116, '0000000\0');
@@ -197,10 +199,6 @@ function buatTar(photos) {
         tulisString(header, 156, '0');
         tulisString(header, 257, 'ustar\0');
         tulisString(header, 263, '00');
-
-        // Gunakan encoder agar aman jika ada karakter non-ASCII
-        const namaBytes = encoder.encode(namaPath);
-        header.set(namaBytes.slice(0, 99), 0);
 
         let checksum = 0;
         for (let i = 0; i < 512; i++) checksum += header[i];
@@ -257,12 +255,15 @@ function kirimDenganProgress(url, body, headers = {}) {
 }
 
 async function saveDataset() {
+    if (state.capturing) {
+        stopCapture();
+    }
     if (!state.photos.length) {
         setStatus('Belum ada foto yang diambil.', 'text-red-400');
         return;
     }
 
-    const sekarang = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
+    const sekarang = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const namaArsip = `dataset_${sekarang}.tar`;
     const tarBlob = buatTar(state.photos);
 
@@ -283,9 +284,15 @@ async function saveDataset() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ filename: namaArsip }),
             });
-            const prepData = await prepRes.json();
+            const prepText = await prepRes.text();
+            let prepData = {};
+            try {
+                prepData = JSON.parse(prepText);
+            } catch {
+                throw new Error(`Server error (HTTP ${prepRes.status})`);
+            }
             if (!prepRes.ok) {
-                throw new Error(prepData.message || 'Gagal menyiapkan upload ke Backblaze B2.');
+                throw new Error(prepData.message || `Gagal menyiapkan upload (HTTP ${prepRes.status}).`);
             }
 
             const buffer = await tarBlob.arrayBuffer();
