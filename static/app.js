@@ -68,15 +68,21 @@ function updateCounts() {
     elements.gallery.classList.toggle('hidden', state.photos.length === 0);
 }
 
+const MAX_GALLERY_ITEMS = 60;
+const MAX_BATCH_BYTES = 2 * 1024 * 1024; // 2 MB agar aman di bawah limit 4.5 MB Vercel
+
+function createPhotoCard(photo) {
+    const card = document.createElement('div');
+    card.className = 'bg-slate-900 rounded-xl overflow-hidden border border-slate-700';
+    card.innerHTML = `<img src="${photo.data}" alt="${photo.filename}" loading="lazy" class="w-full aspect-video object-cover"><div class="p-2 text-xs text-slate-300 truncate">${photo.filename}</div>`;
+    return card;
+}
+
 function renderGallery() {
-    const MAX_RENDER = 100;
-    const latest = state.photos.slice(-MAX_RENDER).reverse();
+    const latest = state.photos.slice(-MAX_GALLERY_ITEMS).reverse();
     elements.gallery.innerHTML = '';
     latest.forEach((photo) => {
-        const card = document.createElement('div');
-        card.className = 'bg-slate-900 rounded-xl overflow-hidden border border-slate-700';
-        card.innerHTML = `<img src="${photo.data}" alt="${photo.filename}" loading="lazy" class="w-full aspect-video object-cover"><div class="p-2 text-xs text-slate-300 truncate">${photo.filename}</div>`;
-        elements.gallery.appendChild(card);
+        elements.gallery.appendChild(createPhotoCard(photo));
     });
     updateCounts();
 }
@@ -95,12 +101,18 @@ function capturePhoto() {
 
     const ctx = elements.canvas.getContext('2d');
     ctx.drawImage(elements.video, 0, 0, targetWidth, targetHeight);
-    state.photos.push({
+    const photo = {
         filename: `gambar-${Date.now()}-${state.photos.length}.jpg`,
         kategori: state.selectedCategory,
         data: elements.canvas.toDataURL('image/jpeg', 0.72),
-    });
+    };
+    state.photos.push(photo);
     updateCounts();
+
+    elements.gallery.prepend(createPhotoCard(photo));
+    while (elements.gallery.children.length > MAX_GALLERY_ITEMS) {
+        elements.gallery.lastElementChild.remove();
+    }
 }
 
 function captureLoopStep() {
@@ -150,30 +162,81 @@ function stopCapture() {
     setStatus('Pengambilan gambar dihentikan.');
 }
 
+function createBatches(photos) {
+    const batches = [];
+    let current = [];
+    let currentBytes = 0;
+
+    for (const photo of photos) {
+        const size = photo.data.length + photo.filename.length + 64;
+        if (current.length > 0 && currentBytes + size > MAX_BATCH_BYTES) {
+            batches.push(current);
+            current = [];
+            currentBytes = 0;
+        }
+        current.push(photo);
+        currentBytes += size;
+    }
+    if (current.length > 0) {
+        batches.push(current);
+    }
+    return batches;
+}
+
 async function saveDataset() {
     if (!state.photos.length) {
         setStatus('Belum ada foto yang diambil.', 'text-red-400');
         return;
     }
-    elements.progress.classList.remove('hidden');
-    elements.progressBar.style.width = '30%';
-    elements.progressText.textContent = `Mengirim ${state.photos.length} foto...`;
 
-    const response = await fetch('/b2_upload_image', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ photos: state.photos }),
-    });
-    if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        setStatus(data.message || 'Upload ke Backblaze B2 gagal.', 'text-red-400');
-        return;
+    const batches = createBatches(state.photos);
+    let uploadedPhotos = 0;
+    let totalArchives = 0;
+
+    elements.saveButton.disabled = true;
+    elements.progress.classList.remove('hidden');
+    elements.progressBar.style.width = '0%';
+    elements.progressText.textContent = `0% (0/${state.photos.length})`;
+    setStatus(`Mengarsipkan & mengunggah dalam ${batches.length} paket...`, 'text-amber-400');
+
+    try {
+        for (const batch of batches) {
+            const response = await fetch('/b2_upload_image', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ photos: batch }),
+            });
+
+            if (!response.ok) {
+                const rawText = await response.text();
+                let msg = `Upload gagal (HTTP ${response.status})`;
+                try {
+                    const errJson = JSON.parse(rawText);
+                    if (errJson.message) msg = errJson.message;
+                } catch {
+                    if (rawText) msg = `${msg}: ${rawText.slice(0, 120)}`;
+                }
+                setStatus(msg, 'text-red-400');
+                return;
+            }
+
+            const result = await response.json();
+            totalArchives += (result.results || []).length;
+            uploadedPhotos += batch.length;
+            const percent = Math.round((uploadedPhotos / state.photos.length) * 100);
+            elements.progressBar.style.width = `${percent}%`;
+            elements.progressText.textContent = `${percent}% (${uploadedPhotos}/${state.photos.length})`;
+        }
+
+        setStatus(
+            `Semua ${uploadedPhotos} foto berhasil diarsipkan dan disimpan ke Backblaze B2 (${totalArchives} arsip .tar).`,
+            'text-emerald-400'
+        );
+    } catch (error) {
+        setStatus(`Koneksi gagal saat upload: ${error.message}`, 'text-red-400');
+    } finally {
+        elements.saveButton.disabled = false;
     }
-    const result = await response.json();
-    const jumlahArsip = (result.results || []).length;
-    elements.progressBar.style.width = '100%';
-    elements.progressText.textContent = `100% (${jumlahArsip}/${jumlahArsip})`;
-    setStatus(`Semua foto berhasil diarsipkan dan disimpan ke Backblaze B2. ${jumlahArsip} arsip .tar terunggah.`, 'text-emerald-400');
 }
 
 async function initCamera() {

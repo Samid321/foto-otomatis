@@ -211,6 +211,8 @@ def upload_to_b2(path, nama, content_type):
 def get_b2_auth():
     if 'auth' in b2_cache:
         return b2_cache['auth']
+    if not B2_KEY_ID or not B2_APP_KEY:
+        raise ValueError('B2_KEY_ID atau B2_APP_KEY belum diatur di Environment Variables.')
 
     auth_str = base64.b64encode(f'{B2_KEY_ID}:{B2_APP_KEY}'.encode('utf-8')).decode('utf-8')
     auth_data = b2_request(
