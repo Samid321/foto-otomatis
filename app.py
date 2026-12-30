@@ -1,10 +1,12 @@
 import base64
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 import shutil
 import tarfile
+import tempfile
 import uuid
 import urllib.error
 import urllib.parse
@@ -256,28 +258,86 @@ def b2_upload_one():
         return jsonify({'status': 'error', 'message': f'Upload gagal: {e}'}), 500
 
 
+def buat_arsip_tar_dari_bytes(kategori, photos):
+    """
+    Membuat file .tar dari list photo dalam memori.
+    photos: list of {'filename': str, 'data': bytes} dalam kategori yang sama.
+    Returns: (bytes_isi_tar, nama_arsip)
+    """
+    # Buat tarfile di memori
+    tar_io = io.BytesIO()
+    with tarfile.open(fileobj=tar_io, mode='w') as tar:
+        for photo in photos:
+            info = tarfile.TarInfo(name=f'{kategori}/{photo["filename"]}')
+            info.size = len(photo['data'])
+            tar.addfile(info, io.BytesIO(photo['data']))
+    # Ambil bytes dari tar
+    tar_bytes = tar_io.getvalue()
+    # Nama arsip: kategori_timestamp_8hex.tar
+    nomor_upload = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+    nomor_upload += f'_{uuid.uuid4().hex[:8]}'
+    nama_arsip = f'{kategori}_{nomor_upload}.tar'
+    return tar_bytes, nama_arsip
+
+
 @app.route('/b2_upload_image', methods=['POST'])
 def b2_upload_image():
-    """Upload a browser-captured image without relying on Vercel's filesystem."""
+    """
+    Terima semua foto base64 sekaligus, kelompokkan per kategori,
+    lalu buat .tar per kategori dan unggah ke Backblaze B2.
+    Payload JSON: { "photos": [ {filename, data: "data:image...", kategori}, ...] }
+    """
     data = request.get_json(silent=True) or {}
-    nama = os.path.basename(data.get('filename', ''))
-    isi_data = data.get('data', '')
-    kategori = data.get('kategori')
-    if kategori not in folder_dataset or not nama or not isinstance(isi_data, str):
-        return jsonify({'status': 'error', 'message': 'Data foto tidak valid.'}), 400
-    if not isi_data.startswith('data:image/') or ',' not in isi_data:
-        return jsonify({'status': 'error', 'message': 'Format foto harus berupa data URL gambar.'}), 400
+    photos = data.get('photos', [])
 
+    if not isinstance(photos, list) or not photos:
+        return jsonify({'status': 'error', 'message': 'Payload "photos" harus berupa list yang berisi minimal satu foto.'}), 400
+
+    foto_aman = []
+    foto_tidak_aman = []
+
+    for p in photos:
+        if not isinstance(p, dict):
+            return jsonify({'status': 'error', 'message': 'Setiap elemen photos harus berupa object.'}), 400
+        kategori = p.get('kategori')
+        nama = os.path.basename(p.get('filename', '') or '')
+        isi_data = p.get('data', '') or ''
+        if kategori not in folder_dataset:
+            return jsonify({'status': 'error', 'message': f'Kategori harus aman atau tidak_aman, got: {kategori}'}), 400
+        if not nama or not isinstance(isi_data, str) or not isi_data.startswith('data:image/') or ',' not in isi_data:
+            return jsonify({'status': 'error', 'message': 'Format foto harus berupa data URL gambar.'}), 400
+        foto = {
+            'filename': nama,
+            'data': base64.b64decode(isi_data.split(',', 1)[1], validate=True),
+        }
+        if kategori == 'aman':
+            foto_aman.append(foto)
+        else:
+            foto_tidak_aman.append(foto)
+
+    results = []
     try:
-        isi_file = base64.b64decode(isi_data.split(',', 1)[1], validate=True)
-        nama_b2 = f'dataset/{kategori}/{nama}'
-        b2_upload_bytes(get_b2_auth(), nama_b2, isi_file, 'image/jpeg')
-        return jsonify({'status': 'ok', 'filename': nama, 'file': nama_b2})
+        for kategori, daftar_foto in (('aman', foto_aman), ('tidak_aman', foto_tidak_aman)):
+            if not daftar_foto:
+                continue
+            tar_bytes, nama_arsip = buat_arsip_tar_dari_bytes(kategori, daftar_foto)
+            nama_b2 = f'dataset/{kategori}/{nama_arsip}'
+            path_arsip = os.path.join(tempfile.gettempdir(), nama_arsip)
+            try:
+                with open(path_arsip, 'wb') as file:
+                    file.write(tar_bytes)
+                upload_to_b2(path_arsip, nama_b2, 'application/x-tar')
+                results.append({'kategori': kategori, 'filename': nama_arsip, 'file': nama_b2, 'status': 'ok'})
+            finally:
+                if os.path.isfile(path_arsip):
+                    os.remove(path_arsip)
     except urllib.error.HTTPError as e:
         detail = e.read().decode('utf-8', errors='ignore')
         return jsonify({'status': 'error', 'message': f'Upload gagal: HTTP {e.code} {detail}'}), e.code
     except Exception as e:
         return jsonify({'status': 'error', 'message': f'Upload gagal: {e}'}), 500
+
+    return jsonify({'status': 'ok', 'results': results})
 
 
 @app.route('/b2_upload_dataset', methods=['POST'])
